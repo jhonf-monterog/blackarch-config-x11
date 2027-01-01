@@ -1,0 +1,10 @@
+# shellcheck shell=sh
+# Highest resolution on every screen (blackarch-max-resolution, from this repository).
+# --watch keeps it up to date when a monitor is plugged in or the VM window is
+# resized; LXDM already starts one in LoginReady, except when it logs in by itself.
+if command -v blackarch-max-resolution >/dev/null 2>&1; then
+  blackarch-max-resolution
+  if ! pgrep -f 'blackarch-max-resolution --watch' >/dev/null 2>&1; then
+    blackarch-max-resolution --watch >/dev/null 2>&1 &
+  fi
+fi

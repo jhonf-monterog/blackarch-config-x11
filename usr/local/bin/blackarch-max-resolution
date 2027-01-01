@@ -1,0 +1,108 @@
+#!/bin/sh
+# blackarch-max-resolution - keep every connected screen at its highest resolution.
+#
+# For each connected output it picks the mode with the most pixels and, at that
+# size, the highest refresh rate. Screens are placed left to right in the order
+# xrandr lists them.
+# In a virtual machine (VirtualBox, VMware, QEMU...) the largest mode is usually
+# bigger than the VM window, so there it uses the mode the hypervisor prefers
+# ("+" in xrandr), which follows the window size. X does not apply that change
+# by itself (on a login screen nothing else does), so --watch does it.
+#
+# Usage: blackarch-max-resolution            apply once
+#        blackarch-max-resolution --watch    apply now and again every time the
+#                                            screens or their modes change (a
+#                                            monitor plugged in, the VM window
+#                                            resized); a resolution chosen by
+#                                            hand stays until then
+#
+# /etc/lxdm/LoginReady starts --watch for the login screen, and it keeps running
+# for the sessions on that display. /etc/xprofile applies it once when a session
+# starts, and starts --watch when nothing else did (LXDM autologin).
+
+mode=once
+[ "${1:-}" != --watch ] || mode=watch
+
+command -v xrandr >/dev/null 2>&1 || exit 0
+[ -n "${DISPLAY:-}" ] || exit 0
+
+vm=0
+if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --vm --quiet; then
+  vm=1
+fi
+
+# one line per connected output: NAME MODE RATE CURRENT_MODE
+# $1: --query (probes the outputs) or --current (what X already knows)
+plan() {
+  xrandr "$1" 2>/dev/null | awk -v vm="$vm" '
+    function flush() {
+      if (vm && pref != "") { best = pref; rate = prate }
+      if (out != "" && best != "") print out, best, rate, (cur == "" ? "-" : cur)
+      out = ""; best = ""; rate = ""; area = 0; cur = ""; pref = ""; prate = ""
+    }
+    /^[^ \t]/ {
+      flush()
+      if ($2 == "connected") out = $1
+      next
+    }
+    out != "" && /^[ \t]+[0-9]+x[0-9]+/ {
+      mode = $1
+      if (mode ~ /i$/) next                     # interlaced
+      split(mode, wh, "x"); a = wh[1] * wh[2]
+      for (i = 2; i <= NF; i++) {
+        r = $i; c = (r ~ /\*/); p = (r ~ /\+/ || $(i + 1) == "+"); gsub(/[^0-9.]/, "", r)
+        if (r == "") continue
+        if (c) cur = mode
+        if (p && pref == "") { pref = mode; prate = r }
+        if (a > area || (a == area && r + 0 > rate + 0)) { area = a; best = mode; rate = r }
+      }
+    }
+    END { flush() }'
+}
+
+# apply the plan in $1
+apply() {
+  plan_text=$1
+  [ -n "$plan_text" ] || return 0
+  set -- xrandr
+  prev="" changed=0
+  while read -r out m rate cur; do
+    [ "$m" != "$cur" ] && changed=1
+    set -- "$@" --output "$out" --mode "$m" --rate "$rate"
+    [ -n "$prev" ] && set -- "$@" --right-of "$prev"
+    prev=$out
+  done <<EOF
+$plan_text
+EOF
+  [ $changed -eq 0 ] || "$@" >/dev/null 2>&1
+  return 0
+}
+
+if [ "$mode" = once ]; then
+  apply "$(plan --query)"
+  exit 0
+fi
+
+# --watch. A VM's virtual outputs are cheap to probe. On real hardware probing
+# reads the monitors' EDID, so it only looks at what X already knows (X probes
+# by itself when a monitor is plugged in).
+if [ $vm -eq 1 ]; then probe=--query; every=2; else probe=--current; every=3; fi
+p="$(plan --query)"
+apply "$p"
+last="$(printf '%s\n' "$p" | cut -d' ' -f1-3)"
+fails=0
+while sleep "$every"; do
+  if ! xrandr --current >/dev/null 2>&1; then
+    # the X server is gone
+    fails=$((fails + 1))
+    [ $fails -ge 5 ] && exit 0
+    continue
+  fi
+  fails=0
+  p="$(plan "$probe")"
+  now="$(printf '%s\n' "$p" | cut -d' ' -f1-3)"
+  if [ "$now" != "$last" ]; then
+    apply "$p"
+    last=$now
+  fi
+done
