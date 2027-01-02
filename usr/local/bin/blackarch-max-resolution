@@ -9,19 +9,30 @@
 # ("+" in xrandr), which follows the window size. X does not apply that change
 # by itself (on a login screen nothing else does), so --watch does it.
 #
-# Usage: blackarch-max-resolution            apply once
-#        blackarch-max-resolution --watch    apply now and again every time the
-#                                            screens or their modes change (a
-#                                            monitor plugged in, the VM window
-#                                            resized); a resolution chosen by
-#                                            hand stays until then
-#
 # /etc/lxdm/LoginReady starts --watch for the login screen, and it keeps running
 # for the sessions on that display. /etc/xprofile applies it once when a session
 # starts, and starts --watch when nothing else did (LXDM autologin).
 
+usage() {
+  cat <<END
+Usage: blackarch-max-resolution [--watch]
+
+Puts every connected screen at its highest resolution.
+
+  --watch      do it now, and again each time that the screens or their modes
+               change (a monitor is plugged in, the window of the virtual machine
+               is resized); a resolution chosen by hand stays until then
+  -h, --help   show this help, and change nothing
+END
+}
+
 mode=once
-[ "${1:-}" != --watch ] || mode=watch
+case ${1:-} in
+  "") ;;
+  --watch) mode=watch ;;
+  -h | --help) usage; exit 0 ;;
+  *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+esac
 
 command -v xrandr >/dev/null 2>&1 || exit 0
 [ -n "${DISPLAY:-}" ] || exit 0
@@ -91,26 +102,46 @@ if [ "$mode" = once ]; then
   exit 0
 fi
 
-# --watch. A VM's virtual outputs are cheap to probe. On real hardware probing
-# reads the monitors' EDID, so it only looks at what X already knows (X probes
-# by itself when a monitor is plugged in).
-if [ $vm -eq 1 ]; then probe=--query; every=2; else probe=--current; every=3; fi
+# --watch
 p="$(plan --query)"
 apply "$p"
 last="$(printf '%s\n' "$p" | cut -d' ' -f1-3)"
-fails=0
-while sleep "$every"; do
-  if ! xrandr --current >/dev/null 2>&1; then
-    # the X server is gone
-    fails=$((fails + 1))
-    [ $fails -ge 5 ] && exit 0
-    continue
-  fi
-  fails=0
-  p="$(plan "$probe")"
+
+# applies the plan only if the screens or their best modes are not the ones of the last time
+follow() {   # --query or --current
+  p="$(plan "$1")"
   now="$(printf '%s\n' "$p" | cut -d' ' -f1-3)"
-  if [ "$now" != "$last" ]; then
-    apply "$p"
-    last=$now
+  [ "$now" != "$last" ] || return 0
+  apply "$p"
+  last=$now
+}
+
+# waits for a change
+wait_for_it() {
+  if [ $vm -eq 1 ]; then
+    # X does not always say that the window has another size, so it has to be asked. The
+    # virtual outputs are cheap to probe
+    follow --query
+  elif command -v xev >/dev/null 2>&1; then
+    # X finds by itself that a monitor was plugged in, and xev shows it. Probing would read the
+    # monitors' EDID
+    follow --current
+    xev -root -event randr 2>/dev/null | while read -r event _; do
+      case $event in RR*) follow --current ;; esac
+    done
+  else
+    follow --current
+  fi
+}
+
+# until the X server is gone: after a logout it can take a while to answer
+fails=0
+while [ $fails -lt 5 ]; do
+  sleep 2
+  if xrandr --current >/dev/null 2>&1; then
+    fails=0
+    wait_for_it
+  else
+    fails=$((fails + 1))
   fi
 done
